@@ -13,7 +13,8 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { useBranches } from "@/lib/use-branches";
 import { useSession } from "@/lib/session";
-import { serverGenerateTemporaryEwayBill } from "@/lib/ewaybill-temporary";
+import { serverGenerateTemporaryEwayBill, serverApproveTemporaryEwayBillForMcp } from "@/lib/ewaybill-temporary";
+import { normalizeTemporaryPayload } from "@/lib/ewaybill-temporary-payload";
 
 const SAMPLE_PAYLOAD = {
   supplyType: "O",
@@ -42,13 +43,13 @@ const SAMPLE_PAYLOAD = {
   shipToGSTIN: "08AHFPJ5504J1ZD",
   shipToTradeName: "SHREE JI CHEM, UDAIPUR",
   otherValue: 0,
-  totalValue: 132082.45,
-  cgstValue: 11887.42,
-  sgstValue: 11887.42,
+  totalValue: 30600,
+  cgstValue: 2754,
+  sgstValue: 2754,
   igstValue: 0,
   cessValue: 0,
   cessNonAdvolValue: 0,
-  totInvValue: 155857.29,
+  totInvValue: 36108,
   transporterId: "",
   transporterName: "KAMAL FREIGHT CARRIER",
   transDocNo: "",
@@ -81,6 +82,8 @@ export function TemporaryEwayBillPanel() {
   const [json, setJson] = useState(() => JSON.stringify(SAMPLE_PAYLOAD, null, 2));
   const [response, setResponse] = useState<unknown>(null);
   const [loading, setLoading] = useState(false);
+  const [approving, setApproving] = useState(false);
+  const [approval,setApproval] = useState<{code:string;expiresAt:string} | null>(null);
   const selectedBranch = useMemo(
     () => branches.find((branch) => branch.id === branchId),
     [branches, branchId],
@@ -90,47 +93,8 @@ export function TemporaryEwayBillPanel() {
     if (!user?.sessionToken) return toast.error("Your session has expired. Please sign in again.");
     if (!branchId) return toast.error("Select a branch first");
     let payload: Record<string, unknown>;
-    try {
-      const parsed: unknown = JSON.parse(json);
-      if (!parsed || Array.isArray(parsed) || typeof parsed !== "object")
-        throw new Error("JSON must be an object");
-      payload = parsed as Record<string, unknown>;
-      const itemList = payload.itemList;
-      if (!Array.isArray(itemList) || itemList.length === 0) {
-        throw new Error("itemList must contain at least one item");
-      }
-      if (String(payload.transMode ?? "") === "1" && !String(payload.vehicleNo ?? "").trim()) {
-        throw new Error("vehicleNo is required when transMode is Road (1)");
-      }
-      const branchGstin = String(selectedBranch?.gstin ?? "")
-        .trim()
-        .toUpperCase();
-      const payloadFromGstin = String(payload.fromGstin ?? "")
-        .trim()
-        .toUpperCase();
-      if (branchGstin && payloadFromGstin && branchGstin !== payloadFromGstin) {
-        throw new Error(
-          `fromGstin ${payloadFromGstin} does not match selected branch GSTIN ${branchGstin}`,
-        );
-      }
-      // The GST E-Way Bill master uses PAC (Packs); PKT is not a valid UQC.
-      payload = {
-        ...payload,
-        itemList: itemList.map((item) => {
-          if (!item || typeof item !== "object" || Array.isArray(item)) return item;
-          const row = item as Record<string, unknown>;
-          return String(row.qtyUnit ?? "")
-            .trim()
-            .toUpperCase() === "PKT"
-            ? { ...row, qtyUnit: "PAC" }
-            : row;
-        }),
-      };
-    } catch (error) {
-      return toast.error(
-        error instanceof Error ? `Invalid JSON: ${error.message}` : "Invalid JSON",
-      );
-    }
+    try { payload = normalizeTemporaryPayload(JSON.parse(json), selectedBranch?.gstin); }
+    catch(error) { return toast.error(error instanceof Error ? error.message : "Invalid JSON"); }
     const docNo = typeof payload.docNo === "string" ? payload.docNo : "without a document number";
     if (
       !window.confirm(
@@ -155,6 +119,25 @@ export function TemporaryEwayBillPanel() {
     }
   }
 
+  async function approveForAi() {
+    if (!user?.sessionToken || user.role !== "admin" || !branchId) return;
+    let payload: Record<string, unknown>;
+    try { payload = normalizeTemporaryPayload(JSON.parse(json), selectedBranch?.gstin); }
+    catch(error) { return toast.error(error instanceof Error ? error.message : "Invalid JSON"); }
+    if (!window.confirm("Authorize AI to submit this exact document " + String(payload.docNo) +
+      " for " + (selectedBranch?.branch_name ?? "this branch") +
+      "? The configured provider may issue a real E-Way Bill. Verify all invoice and transport details first.")) return;
+    setApproving(true);
+    setApproval(null);
+    try {
+      const result = await serverApproveTemporaryEwayBillForMcp({data:{token:user.sessionToken,branchId,payload}});
+      setJson(JSON.stringify(result.payload,null,2));
+      setApproval({code:result.code,expiresAt:result.expiresAt});
+      toast.success("Single-use AI approval created");
+    } catch(error) { toast.error(error instanceof Error ? error.message : "Could not authorize AI"); }
+    finally { setApproving(false); }
+  }
+
   async function copyResponse() {
     if (response == null) return;
     await navigator.clipboard.writeText(JSON.stringify(response, null, 2));
@@ -170,7 +153,7 @@ export function TemporaryEwayBillPanel() {
       <div className="surface-card space-y-5 p-5">
         <div className="space-y-2">
           <Label>Branch *</Label>
-          <Select value={branchId} onValueChange={setBranchId}>
+          <Select value={branchId} disabled={loading || approving} onValueChange={(value) => {setBranchId(value);setApproval(null);}}>
             <SelectTrigger>
               <SelectValue placeholder="Select branch" />
             </SelectTrigger>
@@ -190,22 +173,41 @@ export function TemporaryEwayBillPanel() {
               type="button"
               variant="outline"
               size="sm"
-              onClick={() => setJson(JSON.stringify(SAMPLE_PAYLOAD, null, 2))}
+              disabled={loading || approving}
+              onClick={() => {setJson(JSON.stringify(SAMPLE_PAYLOAD, null, 2));setApproval(null);}}
             >
               Load sample
             </Button>
           </div>
           <Textarea
             value={json}
-            onChange={(event) => setJson(event.target.value)}
+            disabled={loading || approving}
+            onChange={(event) => {setJson(event.target.value);setApproval(null);}}
             className="min-h-[520px] font-mono text-xs"
             spellCheck={false}
           />
         </div>
-        <Button type="button" onClick={() => void generate()} disabled={loading || !branchId}>
+        <Button type="button" onClick={() => void generate()} disabled={loading || approving || !!approval || !branchId}>
           {loading ? <Loader2 className="size-4 animate-spin" /> : <Send className="size-4" />}
           Generate temporary E-Way Bill
         </Button>
+        {user?.role === "admin" && (
+          <div className="space-y-3 rounded-lg border p-4">
+            <h3 className="font-semibold">AI / MCP generation</h3>
+            <p className="text-sm text-muted-foreground">Ask the connected AI to prepare JSON, paste it here, review it and authorize once. The approval expires after ten minutes and only authorizes the exact branch and payload. Do not also submit manually.</p>
+            <Button type="button" variant="outline" onClick={() => void approveForAi()} disabled={loading || approving || !!approval || !branchId}>
+              {approving && <Loader2 className="size-4 animate-spin" />} Approve for AI generation
+            </Button>
+            {approval && <div className="space-y-2 rounded bg-muted/50 p-3">
+              <p className="text-xs">Expires {new Date(approval.expiresAt).toLocaleTimeString()}</p>
+              <pre className="overflow-auto text-xs">{approval.code}</pre>
+              <Button type="button" variant="outline" size="sm" onClick={async () => {
+                await navigator.clipboard.writeText(approval.code); toast.success("Approval copied");
+              }}><Copy className="size-4" /> Copy AI approval</Button>
+              <p className="text-xs text-muted-foreground">Share only with the intended AI. Changing the draft does not revoke an already issued approval.</p>
+            </div>}
+          </div>
+        )}
       </div>
       {response !== null && (
         <div className="surface-card space-y-3 p-5">

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
+import { registerTemporaryEwayBillTools } from "@/lib/ewaybill-temporary-mcp.server";
 import { registerLtmsReportTools } from "@/lib/ltms-report-mcp-data.server";
 import { validateOAuthAccessToken } from "@/lib/ltms-report-mcp-oauth.server";
 
@@ -87,6 +88,7 @@ export async function handleLtmsReportMcpRequest(request: Request): Promise<Resp
       version: "1.1.0",
     });
     registerLtmsReportTools(server, db, key.created_by);
+    registerTemporaryEwayBillTools(server, key.created_by);
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
