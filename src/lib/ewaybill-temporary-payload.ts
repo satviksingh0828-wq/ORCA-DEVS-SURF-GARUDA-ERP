@@ -54,3 +54,17 @@ export function canonicalTemporaryPayload(value: unknown): string {
   if (json === undefined) throw new Error("Only JSON values are allowed");
   return json;
 }
+
+// Validate every document before an administrator approves the batch.
+export function normalizeTemporaryApprovalInput(input: unknown, gstin?: string | null): TemporaryPayload | TemporaryPayload[] {
+  if (!Array.isArray(input)) return normalizeTemporaryPayload(input, gstin);
+  if (input.length < 1 || input.length > 25) throw new Error("Batch must contain 1 to 25 documents");
+  const documents = input.map(value => normalizeTemporaryPayload(value, gstin));
+  const seen = new Set<string>();
+  for (const document of documents) {
+    const key = String(document.docNo).trim().toUpperCase();
+    if (seen.has(key)) throw new Error("Duplicate document number: " + key);
+    seen.add(key);
+  }
+  return documents;
+}
