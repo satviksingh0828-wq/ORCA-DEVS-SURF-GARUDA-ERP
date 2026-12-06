@@ -14,7 +14,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useBranches } from "@/lib/use-branches";
 import { useSession } from "@/lib/session";
 import { serverGenerateTemporaryEwayBill, serverApproveTemporaryEwayBillForMcp } from "@/lib/ewaybill-temporary";
-import { normalizeTemporaryPayload } from "@/lib/ewaybill-temporary-payload";
+import { normalizeTemporaryPayload, normalizeTemporaryApprovalInput } from "@/lib/ewaybill-temporary-payload";
 
 const SAMPLE_PAYLOAD = {
   supplyType: "O",
@@ -89,6 +89,10 @@ export function TemporaryEwayBillPanel() {
     [branches, branchId],
   );
 
+  const isBatch = useMemo(() => {
+    try { return Array.isArray(JSON.parse(json)); } catch { return false; }
+  }, [json]);
+
   async function generate() {
     if (!user?.sessionToken) return toast.error("Your session has expired. Please sign in again.");
     if (!branchId) return toast.error("Select a branch first");
@@ -121,10 +125,12 @@ export function TemporaryEwayBillPanel() {
 
   async function approveForAi() {
     if (!user?.sessionToken || user.role !== "admin" || !branchId) return;
-    let payload: Record<string, unknown>;
-    try { payload = normalizeTemporaryPayload(JSON.parse(json), selectedBranch?.gstin); }
+    let payload: Record<string, unknown> | Record<string, unknown>[];
+    try { payload = normalizeTemporaryApprovalInput(JSON.parse(json), selectedBranch?.gstin); }
     catch(error) { return toast.error(error instanceof Error ? error.message : "Invalid JSON"); }
-    if (!window.confirm("Authorize AI to submit this exact document " + String(payload.docNo) +
+    const documents = Array.isArray(payload) ? payload : [payload];
+    if (!window.confirm("Authorize AI to submit these " + documents.length + " exact document(s): " +
+      documents.map(document => String(document.docNo)).join(", ") +
       " for " + (selectedBranch?.branch_name ?? "this branch") +
       "? The configured provider may issue a real E-Way Bill. Verify all invoice and transport details first.")) return;
     setApproving(true);
@@ -133,7 +139,7 @@ export function TemporaryEwayBillPanel() {
       const result = await serverApproveTemporaryEwayBillForMcp({data:{token:user.sessionToken,branchId,payload}});
       setJson(JSON.stringify(result.payload,null,2));
       setApproval({code:result.code,expiresAt:result.expiresAt});
-      toast.success("Single-use AI approval created");
+      toast.success("AI approval created for " + documents.length + " document(s)");
     } catch(error) { toast.error(error instanceof Error ? error.message : "Could not authorize AI"); }
     finally { setApproving(false); }
   }
@@ -187,16 +193,16 @@ export function TemporaryEwayBillPanel() {
             spellCheck={false}
           />
         </div>
-        <Button type="button" onClick={() => void generate()} disabled={loading || approving || !!approval || !branchId}>
+        <Button type="button" onClick={() => void generate()} disabled={loading || approving || !!approval || !branchId || isBatch}>
           {loading ? <Loader2 className="size-4 animate-spin" /> : <Send className="size-4" />}
           Generate temporary E-Way Bill
         </Button>
         {user?.role === "admin" && (
           <div className="space-y-3 rounded-lg border p-4">
             <h3 className="font-semibold">AI / MCP generation</h3>
-            <p className="text-sm text-muted-foreground">Ask the connected AI to prepare JSON, paste it here, review it and authorize once. The approval expires after ten minutes and only authorizes the exact branch and payload. Do not also submit manually.</p>
+            <p className="text-sm text-muted-foreground">Ask AI to prepare one JSON object or an array of up to 25 documents. Paste and review all documents, then approve once. One code authorizes only the reviewed documents in the selected branch, each at most once, for ten minutes. Do not also submit manually.</p>
             <Button type="button" variant="outline" onClick={() => void approveForAi()} disabled={loading || approving || !!approval || !branchId}>
-              {approving && <Loader2 className="size-4 animate-spin" />} Approve for AI generation
+              {approving && <Loader2 className="size-4 animate-spin" />} {isBatch ? "Approve batch for AI generation" : "Approve for AI generation"}
             </Button>
             {approval && <div className="space-y-2 rounded bg-muted/50 p-3">
               <p className="text-xs">Expires {new Date(approval.expiresAt).toLocaleTimeString()}</p>
