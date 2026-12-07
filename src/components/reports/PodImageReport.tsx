@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { Download, Eye, FileImage, RefreshCw, Search } from "lucide-react";
 import { toast } from "sonner";
 import * as XLSX from "xlsx";
@@ -33,7 +33,7 @@ const getField = (row: PodReportRow): Array<string | number> => [
   row.front ? "Y" : "N", row.back ? "Y" : "N",
   row.signature ? "Y" : "N",
   row.uploadDocument === null ? "—" : row.uploadDocument ? "Y" : "N",
-  row.front || row.back || row.signature ? "Available in ERP" : "N",
+  !row.podId ? "POD Pending" : row.front || row.back || row.signature ? "Available in ERP" : "N",
 ];
 const safeExcelCell = (val: string | number) => typeof val === "string" && /^[=+\-@\t\r]/.test(val)
   ? "'" + val : val;
@@ -62,15 +62,15 @@ export function PodImageReport() {
   const [previewLoading, setPreviewLoading] = useState(false);
   const [activeKind, setActiveKind] = useState<(typeof KINDS)[number]>("front");
 
-  const params = (targetPage = 0, exportAll = false) => ({
+  const params = (targetPage = 0, exportAll = false, view = status) => ({
     sessionToken: user?.sessionToken ?? "", fromDate, toDate,
-    branchId, sourceId, search, page: targetPage, exportAll,
+    branchId, sourceId, search, page: targetPage, exportAll, includePending: view === "all_pending",
   });
-  async function load(target = 0) {
+  async function load(target = 0, view = status) {
     if (!user?.sessionToken) return toast.error("Sign in to view the POD report.");
     setLoading(true);
     try {
-      const response = await fetchPodImageReport({ data: params(target) });
+      const response = await fetchPodImageReport({ data: params(target, false, view) });
       setResult(response);
       setPage(response.page);
     } catch (error) {
@@ -86,12 +86,14 @@ export function PodImageReport() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.sessionToken]);
 
-  const filtered = useMemo(() => (result?.rows ?? []).filter((row) =>
-    status === "all" || (status === "front" && row.front) ||
-    (status === "back" && row.back) ||
-    (status === "signature" && row.signature) ||
-    (status === "missing" && !row.front && !row.back && !row.signature),
-  ), [result, status]);
+  const matchesView = (row: PodReportRow) =>
+    status === "all_pending" || (Boolean(row.podId) && (
+      status === "all" || (status === "front" && row.front) ||
+      (status === "back" && row.back) ||
+      (status === "signature" && row.signature) ||
+      (status === "missing" && !row.front && !row.back && !row.signature)
+    ));
+  const filtered = (result?.rows ?? []).filter(matchesView);
   const pageCount = Math.max(1, Math.ceil((result?.total ?? 0) / 50));
   const availableCopies = filtered.reduce((sum, row) =>
     sum + Number(row.front) + Number(row.back) + Number(row.signature), 0);
@@ -101,11 +103,7 @@ export function PodImageReport() {
     setExporting(true);
     try {
       const all = await fetchPodImageReport({ data: params(0, true) });
-      const selected = all.rows.filter((row) =>
-        status === "all" || (status === "front" && row.front) ||
-        (status === "back" && row.back) ||
-        (status === "signature" && row.signature) ||
-        (status === "missing" && !row.front && !row.back && !row.signature));
+      const selected = all.rows.filter(matchesView);
       const matrix = [
         [...HEADERS],
         ...selected.map((row) => getField(row).map(safeExcelCell)),
@@ -131,6 +129,7 @@ export function PodImageReport() {
   }
 
   async function openPreview(row: PodReportRow) {
+    if (!row.podId) return;
     if (!user?.sessionToken) return toast.error("Sign in again to view POD images.");
     setPreviewRow(row);
     setPreviewLinks(null);
@@ -194,10 +193,18 @@ export function PodImageReport() {
           </label>
           <label className="space-y-1.5 text-xs font-medium">
             View
-            <Select value={status} onValueChange={setStatus}>
+            <Select value={status} disabled={loading || exporting} onValueChange={(value) => {
+              setStatus(value);
+              if ((value === "all_pending") !== (status === "all_pending")) {
+                setResult(null);
+                setPage(0);
+                void load(0, value);
+              }
+            }}>
               <SelectTrigger><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All</SelectItem>
+                <SelectItem value="all_pending">All + Pending</SelectItem>
                 <SelectItem value="front">Front copy</SelectItem>
                 <SelectItem value="back">Back copy</SelectItem>
                 <SelectItem value="signature">Signature</SelectItem>
@@ -213,6 +220,7 @@ export function PodImageReport() {
           <p className="text-xs text-muted-foreground">
             Images are fetched securely from Outward POD only when you click View.
             Exports contain availability flags, not expiring private image links.
+            {status === "all_pending" && " Pending consignments use their delivery date, or consignment date if delivery date is unknown, for the date filter."}
           </p>
           <div className="flex gap-2">
             <Button size="sm" variant="outline" disabled={loading} onClick={() => void load(page)}>
@@ -228,7 +236,7 @@ export function PodImageReport() {
 
       <div className="grid gap-3 sm:grid-cols-3">
         <div className="rounded-lg border border-border bg-card p-3">
-          <p className="text-xs text-muted-foreground">POD records</p>
+          <p className="text-xs text-muted-foreground">{status === "all_pending" ? "POD + pending records" : "POD records"}</p>
           <p className="text-xl font-semibold">{(result?.total ?? 0).toLocaleString("en-IN")}</p>
         </div>
         <div className="rounded-lg border border-border bg-card p-3">
@@ -257,14 +265,16 @@ export function PodImageReport() {
             </thead>
             <tbody>
               {filtered.map((row) => (
-                <tr key={row.podId} className="hover:bg-muted/30">
+                <tr key={row.podId ?? "pending-" + row.consignmentId} className="hover:bg-muted/30">
                   {getField(row).map((value, idx) =>
                     <td key={idx} className="max-w-[250px] border-b border-r border-border px-3 py-2 align-top">
                       {idx === 12
-                        ? <Button size="sm" variant="outline" className="h-7 gap-1"
-                            onClick={() => void openPreview(row)}>
-                            <Eye className="size-3.5" /> View / Download
-                          </Button>
+                        ? row.podId
+                          ? <Button size="sm" variant="outline" className="h-7 gap-1"
+                              onClick={() => void openPreview(row)}>
+                              <Eye className="size-3.5" /> View / Download
+                            </Button>
+                          : <span className="font-medium text-amber-600 dark:text-amber-400">POD Pending</span>
                         : idx >= 8 && idx <= 10
                           ? <span className={value === "Y" ? "font-semibold text-foreground" : "text-muted-foreground"}>
                               {String(value)}
@@ -284,7 +294,7 @@ export function PodImageReport() {
           </table>
         </div>
         <div className="flex justify-between items-center border-t border-border p-3 text-xs">
-          <span className="text-muted-foreground">Up to 50 POD records per page.</span>
+          <span className="text-muted-foreground">Up to 50 records per page.</span>
           <div className="flex gap-2">
             <Button size="sm" variant="outline" disabled={loading || page <= 0}
               onClick={() => void load(page - 1)}>Previous</Button>

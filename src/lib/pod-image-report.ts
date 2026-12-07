@@ -11,9 +11,11 @@ type Request = {
   search?: string;
   page?: number;
   exportAll?: boolean;
+  includePending?: boolean;
 };
 export type PodReportRow = {
-  podId: string;
+  podId: string | null;
+  consignmentId: string;
   consignmentNumber: string;
   receivingDate: string;
   source: string;
@@ -89,6 +91,22 @@ async function listRelated(db: any, table: string, select: string, ids: string[]
   return output;
 }
 
+/** Read a bounded range in chunks to respect the API's default row limit. */
+async function readReportRange(query: any, start: number, size: number) {
+  const rows: any[] = [];
+  let total = 0;
+  // A one-row request also obtains the exact count when this group is off-page.
+  for (let offset = 0; offset < Math.max(1, size); offset += 1000) {
+    const chunk = Math.min(1000, Math.max(1, size) - offset);
+    const { data, count, error } = await query.range(start + offset, start + offset + chunk - 1);
+    if (error) throw new Error("Could not load POD image report: " + error.message);
+    if (offset === 0) total = count ?? (data ?? []).length;
+    if (size > 0) rows.push(...(data ?? []));
+    if ((data ?? []).length < chunk || start + offset + chunk >= total) break;
+  }
+  return { rows, total };
+}
+
 /** Fetch only the POD rows and branches authorised for the signed-in user. */
 export const fetchPodImageReport = createServerFn({ method: "POST" })
   .validator((data: Request) => data)
@@ -122,17 +140,47 @@ export const fetchPodImageReport = createServerFn({ method: "POST" })
       )
       .gte("delivery_date", from).lte("delivery_date", to)
       .order("delivery_date", { ascending: false })
-      .order("created_at", { ascending: false });
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false });
     if (allowedBranches) query = query.in("consignment.branch_id", allowedBranches);
     if (branchId !== "all") query = query.eq("consignment.branch_id", branchId);
     if (data.sourceId && data.sourceId !== "all")
       query = query.eq("consignment.source_id", data.sourceId);
     const search = str(data.search).replace(/[%_]/g, "").slice(0, 100);
     if (search) query = query.ilike("consignment.consignment_number", "%" + search + "%");
-    const { data: pods, error, count } =
-      await query.range(page * pageSize, page * pageSize + pageSize - 1);
-    if (error) throw new Error("Could not load POD image report: " + error.message);
-    const selected = (pods ?? []) as any[];
+    const start = page * pageSize;
+    const completed = await readReportRange(query, start, pageSize);
+    const selected = completed.rows;
+    let count = completed.total;
+
+    if (data.includePending === true) {
+      // The unfiltered embedded relation is an anti-join: exclude every
+      // consignment with a POD, even if that POD is outside the date range.
+      let pendingQuery = db.from("consignments")
+        .select(
+          "id,branch_id,consignment_number,consignment_date,delivery_date,source_id,from_details,to_details," +
+          "source:contracts(contract_name),outward_pod:outward_pods(id)",
+          { count: "exact" },
+        )
+        .is("outward_pod", null)
+        .or("and(delivery_date.gte." + from + ",delivery_date.lte." + to + ")," +
+          "and(delivery_date.is.null,consignment_date.gte." + from + ",consignment_date.lte." + to + ")")
+        .order("consignment_date", { ascending: false })
+        .order("id", { ascending: false });
+      if (allowedBranches) pendingQuery = pendingQuery.in("branch_id", allowedBranches);
+      if (branchId !== "all") pendingQuery = pendingQuery.eq("branch_id", branchId);
+      if (data.sourceId && data.sourceId !== "all")
+        pendingQuery = pendingQuery.eq("source_id", data.sourceId);
+      if (search) pendingQuery = pendingQuery.ilike("consignment_number", "%" + search + "%");
+      // Preserve the existing POD ordering; append pending consignments.
+      const pending = await readReportRange(
+        pendingQuery, Math.max(0, start - completed.total), Math.max(0, pageSize - selected.length),
+      );
+      count += pending.total;
+      selected.push(...pending.rows.map((cn: any) => ({
+        id: null, delivery_date: cn.delivery_date, consignment: cn,
+      })));
+    }
     const consignmentIds = unique(selected.map((pod) => info(pod.consignment).id));
     const [shipments, packages] = await Promise.all([
       listRelated(db, "shipments",
@@ -168,7 +216,8 @@ export const fetchPodImageReport = createServerFn({ method: "POST" })
       const fromDetails = info(cn.from_details);
       const toDetails = info(cn.to_details);
       return {
-        podId: str(pod.id),
+        podId: pod.id ? str(pod.id) : null,
+        consignmentId: str(cn.id),
         consignmentNumber: str(cn.consignment_number),
         receivingDate: formatConsignmentReportDate(pod.delivery_date),
         source: str(info(cn.source).contract_name),
